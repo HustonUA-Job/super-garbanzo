@@ -52,7 +52,8 @@ export const DEFAULTS = {
   head: 0, neck: 0, shoulders: 0, chest: 0, arms: 0, armLen: 0,
   torso: 0, waist: 0, belly: 0,
   hips: 0, glutes: 0, thighs: 0, calves: 0, legLen: 0,
-  walk: 1, tempo: 50, stride: 50, sway: 45, swing: 50, bounce: 45, posture: 50,
+  harmony: 60,
+  walk: 1, tempo: 44, stride: 66, sway: 48, swing: 20, bounce: 34, posture: 64, line: 82,
   soft: 45, amp: 50, damp: 45, cloth: 50, wind: 15,
 };
 
@@ -97,74 +98,223 @@ export function createEngine(meta, data) {
   }
 
   /* ---------- shape ---------- */
+  const simRoots = new Set();                    // bones driven by the cloth solver, filled below
   const P0 = bind.map(b => [...b]);              // reshaped joint positions
   const S = bones.map(() => [1, 0, 0, 0, 1, 0, 0, 0, 1]);
   const off = bones.map(() => [0, 0, 0]);        // joint offset from parent after reshaping
   const mulS = (m, v) => [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[3] * v[0] + m[4] * v[1] + m[5] * v[2], m[6] * v[0] + m[7] * v[1] + m[8] * v[2]];
-  let girth = {}, rig = {}, scale = 1;
+  const inv3 = m => {
+    const [a, b, c, d, e, f, g, h, i] = m, A = e * i - f * h, B = f * g - d * i, C = d * h - e * g, D = 1 / (a * A + b * B + c * C);
+    return [A * D, (c * h - b * i) * D, (b * f - c * e) * D, B * D, (a * i - c * g) * D, (c * d - a * f) * D, C * D, (b * g - a * h) * D, (a * e - b * d) * D];
+  };
+  // position in the reshaped rest pose of a bind-space point carried by vertex v's bones
+  const restOf = (v, x, y, z) => {
+    let X = 0, Y = 0, Z = 0;
+    for (let k = 0; k < 4; k++) {
+      const w = data.jw[v * 4 + k] / 255; if (!w) continue;
+      const j = data.ji[v * 4 + k], m = S[j], b = bind[j], q = P0[j], dx = x - b[0], dy = y - b[1], dz = z - b[2];
+      X += w * (q[0] + m[0] * dx + m[1] * dy + m[2] * dz); Y += w * (q[1] + m[3] * dx + m[4] * dy + m[5] * dz); Z += w * (q[2] + m[6] * dx + m[7] * dy + m[8] * dz);
+    }
+    return [X, Y, Z];
+  };
 
+  // Garment bones: collar, cape and straps. They follow the body surface, not just their parent joint.
+  const garment = new Set(['Ctr_L_Clavicle', 'Ctr_R_Clavicle', 'Ctr_L_Collar_A_01', 'Ctr_R_Collar_A_01', 'Ctr_L_Cape_A_01', 'Ctr_R_Cape_A_01', 'Ctr_B_Cape_01'].flatMap(under));
+  const isStrap = bones.map(([n]) => /Skn_[LR]_Cape_B/.test(n));
+
+  // Wrap: every garment vertex and garment joint is tied to its nearest patch of body surface.
+  const KN = 8, bodyV = []; for (let v = 0; v < V; v++) if (data.tag[v] === 1) bodyV.push(v);
+  const wrapV = []; for (let v = 0; v < V; v++) if (data.tag[v] === 2 || data.tag[v] === 4) wrapV.push(v);
+  const wrap = (() => {
+    const cell = .03, key = (i, j, k) => (i + 64) * 16384 + (j + 8) * 128 + (k + 64), grid = new Map(), c = x => Math.floor(x / cell);
+    // identical positions (UV seams) would crowd out real neighbours, so keep one of each
+    const seen = new Set();
+    for (const v of bodyV) {
+      const x = base[v * 3], y = base[v * 3 + 1], z = base[v * 3 + 2], id3 = Math.round(x * 500) + ',' + Math.round(y * 500) + ',' + Math.round(z * 500);
+      if (seen.has(id3)) continue; seen.add(id3);
+      const k = key(c(x), c(y), c(z)); (grid.get(k) ?? grid.set(k, []).get(k)).push(v);
+    }
+    const pts = wrapV.length + N, idx = new Int32Array(pts * KN), wt = new Float32Array(pts * KN), hold = new Float32Array(pts);
+    const find = (n, x, y, z, near, far) => {
+      const ci = c(x), cj = c(y), ck = c(z), best = [];
+      for (let R = 0; R <= 5; R++) {
+        for (let i = -R; i <= R; i++) for (let j = -R; j <= R; j++) for (let k = -R; k <= R; k++) {
+          if (max(abs(i), abs(j), abs(k)) !== R) continue;
+          for (const v of grid.get(key(ci + i, cj + j, ck + k)) ?? []) {
+            const d = (base[v * 3] - x) ** 2 + (base[v * 3 + 1] - y) ** 2 + (base[v * 3 + 2] - z) ** 2;
+            if (best.length < KN || d < best[KN - 1][0]) { best.push([d, v]); best.sort((a, b) => a[0] - b[0]); if (best.length > KN) best.pop(); }
+          }
+        }
+        if (best.length === KN && best[KN - 1][0] < (R * cell) ** 2) break;
+      }
+      if (!best.length) return;
+      const d0 = best[0][0], h = 2 * max(d0, 1.4e-4); let sum = 0;
+      best.forEach(([d], i) => { sum += wt[n * KN + i] = exp(-(d - d0) / h); });
+      best.forEach(([, v], i) => { idx[n * KN + i] = v; wt[n * KN + i] /= sum; });
+      hold[n] = 1 - smooth(near, far, sqrt(d0));
+    };
+    wrapV.forEach((v, n) => find(n, base[v * 3], base[v * 3 + 1], base[v * 3 + 2], ...(data.tag[v] === 4 ? [.1, .2] : [.03, .13])));
+    for (const j of garment) find(wrapV.length + j, ...bind[j], .03, .13);
+    return { idx, wt, hold };
+  })();
+  const bodyMove = new Float32Array(V * 3);     // how far each skin vertex travelled in the reshaped rest pose
+  const moved = v => [base[v * 3] + bodyMove[v * 3], base[v * 3 + 1] + bodyMove[v * 3 + 1], base[v * 3 + 2] + bodyMove[v * 3 + 2]];
+  const surfaceMove = n => { const o = [0, 0, 0]; for (let k = n * KN; k < n * KN + KN; k++) { const w = wrap.wt[k], v = wrap.idx[k] * 3; if (w) for (let c = 0; c < 3; c++) o[c] += w * bodyMove[v + c]; } return o; };
+
+  // Measured girths (mean radius of a slice of skin) drive the colliders, the arms and the stance.
+  const segs = {}; for (const s of ['L', 'R']) Object.assign(segs, { ['thigh' + s]: [s + '_Thigh', s + '_Calf'], ['calf' + s]: [s + '_Calf', s + '_Foot'], ['uarm' + s]: [s + '_UpperArm', s + '_Forearm'], ['farm' + s]: [s + '_Forearm', s + '_Hand'] });
+  const slices = {};
+  const slice = (n, w, axis, lo, hi) => { slices[n] = { v: bodyV.filter(v => { if (w[v] < .6) return false; const h = axis(v); return h > lo && h < hi; }), r0: 0, r: 0 }; };
+  for (const s of ['L', 'R']) for (const g of ['thigh', 'calf', 'uarm', 'farm']) {
+    const [a, b] = segs[g + s].map(n => bind[id[n]]), d = sub(b, a), l2 = dot(d, d);
+    slice(g + s, rw[g + s], v => ((base[v * 3] - a[0]) * d[0] + (base[v * 3 + 1] - a[1]) * d[1] + (base[v * 3 + 2] - a[2]) * d[2]) / l2, .18, .45);
+    slices[g + s].seg = segs[g + s].map(n => id[n]);
+  }
+  const trunk = rw.torso.map((x, v) => x + rw.chestL[v] + rw.chestR[v] + rw.thighL[v] + rw.thighR[v]);
+  for (const [n, y] of [['hips', .79], ['waist', .925], ['ribs', 1.04]]) slice(n, trunk, v => base[v * 3 + 1], y - .015, y + .015);
+  const TRUNK = 14, trunkBin = new Int8Array(V).fill(-1); for (const v of bodyV) if (trunk[v] > .6) trunkBin[v] = clamp(Math.floor((base[v * 3 + 1] - .55) / .045), -1, TRUNK - 1);
+  function measure() {
+    for (const n in slices) {
+      const s = slices[n]; let sum = 0;
+      for (const v of s.v) {
+        const q = moved(v);
+        if (s.seg) { const a = P0[s.seg[0]], d = norm(sub(P0[s.seg[1]], a)), e = sub(q, a), h = dot(e, d); sum += len(sub(e, mul(d, h))); } else sum += hypot(q[0], q[2]);
+      }
+      s.r = sum / (s.v.length || 1); if (!s.r0) s.r0 = s.r; s.k = s.r / s.r0;
+    }
+    // how far each arm must hang from the body to clear it, over every height the arm passes
+    const wide = new Float32Array(TRUNK), high = new Float32Array(TRUNK).fill(9);
+    for (const v of bodyV) { const b = trunkBin[v]; if (b < 0) continue; const q = moved(v); wide[b] = max(wide[b], abs(q[0])); high[b] = min(high[b], q[1]); }
+    const sh = P0[id.L_UpperArm], armL = len(sub(P0[id.L_Hand], sh)) + .07, rad = .034 * slices.farmL.k; let ang = -1;
+    for (let b = 0; b < TRUNK; b++) { const dy = sh[1] - high[b] - .02; if (dy > .13 && dy < armL) ang = max(ang, Math.atan((wide[b] + rad - sh[0]) / dy)); }
+    girth.hang = ang; if (girth0 === null) girth0 = ang;
+    girth.down = clamp(.50 - (ang - girth0), -.25, .60);
+    const hx = P0[id.L_Thigh][0] - bind[id.L_Thigh][0], rt = slices.thighL;
+    girth.apart = max(0, (rt.r - rt.r0) * 1.5 - hx * .8) + max(0, slices.calfL.r - slices.calfL.r0) * .6;
+  }
+  // Lighting normals follow the new surface. The authored normals are kept and only turned by the change in slope.
+  const nor = new Int8Array(data.nor), turnNormals = (() => {
+    const tri = []; for (let t = meta.groups[1][0], e = t + meta.groups[1][1]; t < e; t += 3) if (data.tag[data.idx[t]] === 1) tri.push(data.idx[t], data.idx[t + 1], data.idx[t + 2]);
+    const T = new Int32Array(tri), at = new Map(), weld = new Int32Array(V), list = [...new Set(tri)]; let n = 0;
+    for (const v of list) { const k = [0, 1, 2].map(c => Math.round(base[v * 3 + c] * 1e4)).join(); if (!at.has(k)) at.set(k, n++); weld[v] = at.get(k); }
+    const calc = P => {
+      const o = new Float32Array(n * 3);
+      for (let t = 0; t < T.length; t += 3) {
+        const a = T[t] * 3, b = T[t + 1] * 3, c = T[t + 2] * 3, ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+        const x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx;
+        for (let k = 0; k < 3; k++) { const w = weld[T[t + k]] * 3; o[w] += x; o[w + 1] += y; o[w + 2] += z; }
+      }
+      return o;
+    }, N0 = calc(base);
+    return () => {
+      const N1 = calc(out);
+      for (const v of list) {
+        const w = weld[v] * 3, o = v * 4, a = norm([N0[w], N0[w + 1], N0[w + 2]]), b = norm([N1[w], N1[w + 1], N1[w + 2]]), r = qrot(qfrom(a, b), [data.nor[o], data.nor[o + 1], data.nor[o + 2]]);
+        nor[o] = r[0]; nor[o + 1] = r[1]; nor[o + 2] = r[2];
+      }
+    };
+  })();
+  let girth = {}, girth0 = null, rig = {}, scale = 1;
+
+  const REGION = ['shoulders', 'chest', 'arms', 'waist', 'hips', 'glutes', 'thighs', 'calves'];
   function reshape() {
-    const u = k => p[k] / 100, m = u('mass'), mus = u('muscle'), mp = max(m, 0), mn = min(m, 0);
+    // past ±100 most sliders accelerate into fantasy proportions
+    const FAR = { chest: 1, glutes: 1, hips: 1.4, belly: 1.4, mass: 1.6, head: 1, harmony: 1 };
+    const raw = k => { const x = p[k] / 100, a = abs(x); return a <= 1 ? x : Math.sign(x) * (1 + (a - 1) * (FAR[k] ?? 2)); }, E = {}, h = p.harmony / 100;
+    for (const k in DEFAULTS) E[k] = raw(k);
+    // Bodies change as a whole: each part pulls its neighbours along.
+    const R = Object.fromEntries(REGION.map(k => [k, raw(k)]));
+    E.hips += h * (.28 * R.thighs + .15 * R.glutes);
+    E.thighs += h * (.38 * R.hips + .18 * R.glutes + .22 * R.calves);
+    E.glutes += h * (.30 * R.hips + .12 * R.thighs);
+    E.calves += h * .34 * R.thighs;
+    E.waist += h * (.14 * R.hips + .18 * R.shoulders + .16 * R.chest);
+    E.shoulders += h * (.20 * R.arms + .14 * R.chest);
+    E.arms += h * .36 * R.shoulders;
+    const u = k => E[k], m = u('mass'), mus = u('muscle'), mp = max(m, 0), mn = min(m, 0);
+    const cap = x => x < 0 ? -.52 * Math.tanh(-x / .52) : x;       // nothing can shrink to a thread
     scale = 1 + .14 * u('height');
-    const g = girth = {
-      waist: .20 * u('waist') + .30 * mp + .10 * mn - .04 * mus,
-      hips: .15 * u('hips') + .14 * mp + .06 * mn,
-      ribs: .10 * mp + .05 * mn + .07 * mus,
+    const g = {
+      waist: cap(.20 * u('waist') + .30 * mp + .10 * mn - .04 * mus),
+      hips: cap(.15 * u('hips') + .14 * mp + .06 * mn),
+      ribs: cap(.10 * mp + .05 * mn + .07 * mus + h * (.08 * R.shoulders + .05 * R.chest + .04 * R.waist)),
       belly: .034 * u('belly') + .034 * mp + .008 * mn,
       glutes: .020 * u('glutes') + .015 * mp + .008 * mn,
-      thigh: .22 * u('thighs') + .20 * mp + .10 * mn + .08 * mus,
-      calf: .22 * u('calves') + .15 * mp + .08 * mn + .14 * mus,
-      uarm: .28 * u('arms') + .32 * mp + .12 * mn + .24 * mus,
-      farm: .20 * u('arms') + .16 * mp + .08 * mn + .18 * mus,
-      chest: .20 * u('chest') + .08 * mp + .05 * mn,
-      neck: .12 * mp + .05 * mn + .14 * mus,
+      thigh: cap(.22 * u('thighs') + .20 * mp + .10 * mn + .08 * mus),
+      calf: cap(.22 * u('calves') + .15 * mp + .08 * mn + .14 * mus),
+      uarm: cap(.28 * u('arms') + .32 * mp + .12 * mn + .24 * mus),
+      farm: cap(.20 * u('arms') + .16 * mp + .08 * mn + .18 * mus),
+      chest: cap(.20 * u('chest') + .08 * mp + .05 * mn),
+      neck: cap(.12 * mp + .05 * mn + .14 * mus + h * .12 * R.shoulders - h * .10 * max(raw('neck'), 0)),
     };
     // bone stretches
     const kL = 1 + .13 * u('legLen'), kT = 1 + .12 * u('torso'), kA = 1 + .13 * u('armLen'), kH = 1 + .14 * u('head'),
-      kN = 1 + .45 * u('neck'), kS = 1 + .20 * u('shoulders') + .08 * mus + .05 * mp, kHand = 1 + .05 * u('armLen') + .04 * mus;
+      kN = 1 + .45 * u('neck'), kS = max(.62, 1 + .20 * u('shoulders') + .08 * mus + .05 * mp), kHand = 1 + .05 * u('armLen') + .04 * mus;
     const diag = (a, b, c) => [a, 0, 0, 0, b, 0, 0, 0, c];
     const along = (a, k) => { const e = k - 1; return [1 + e * a[0] * a[0], e * a[0] * a[1], e * a[0] * a[2], e * a[0] * a[1], 1 + e * a[1] * a[1], e * a[1] * a[2], e * a[0] * a[2], e * a[1] * a[2], 1 + e * a[2] * a[2]]; };
     const armDir = { L: norm(sub(bind[id.L_Hand], bind[id.L_UpperArm])), R: norm(sub(bind[id.R_Hand], bind[id.R_UpperArm])) };
+    // the cape is re-cut for the new figure: longer for a taller one, fuller for a wider one
+    const top = bind[id.Spine4][1], legs = .659, trunkH = top - legs - .132, cut = (.132 + legs * kL + trunkH * kT) / top, full = 1 + .5 * (kS - 1) + .35 * max(g.hips, 0) + .15 * max(g.ribs, 0);
+    const place = (i, q) => {
+      const d = mulS(S[q], sub(bind[i], bind[q]));
+      if (i === id.L_Thigh || i === id.R_Thigh) d[0] *= 1 + g.hips * .8 + max(g.thigh, 0) * .55;
+      off[i] = d; P0[i] = add(P0[q], d);
+    };
     for (let i = 0; i < N; i++) {
       const G = grp[i], s = G.slice(-1);
-      S[i] = G === 'head' ? diag(kH, kH, kH) : G === 'torso' ? diag(1, i === id.Pelvis || /Pelvis_0/.test(bones[i][0]) ? 1 : kT, 1) : G === 'neck' ? diag(1, kN, 1)
-        : /^(thigh|calf)/.test(G) ? diag(1, kL, 1) : /^(uarm|farm)/.test(G) ? along(armDir[s], kA)
-          : /^hand/.test(G) ? diag(kHand, kHand, kHand) : /^clav/.test(G) ? diag(kS, 1, 1) : diag(1, 1, 1);
-      const q = parent[i];
-      if (q < 0) { P0[i] = [...bind[i]]; off[i] = [...bind[i]]; continue; }
-      let d = mulS(S[q], sub(bind[i], bind[q]));
-      if (/^[LR]_Thigh$/.test(bones[i][0])) d[0] *= 1 + g.hips * .8 + max(g.thigh, 0) * .55;
-      off[i] = d; P0[i] = add(P0[q], d);
+      S[i] = isStrap[i] ? diag(1, kT, 1) : garment.has(i) ? (simRoots.has(i) ? diag(full, cut, full) : diag(1, 1, 1))
+        : G === 'head' ? diag(kH, kH, kH) : G === 'torso' ? diag(1, i === id.Pelvis || /Pelvis_0/.test(bones[i][0]) ? 1 : kT, 1) : G === 'neck' ? diag(1, kN, 1)
+          : /^(thigh|calf)/.test(G) ? diag(1, kL, 1) : /^(uarm|farm)/.test(G) ? along(armDir[s], kA)
+            : /^hand/.test(G) ? diag(kHand, kHand, kHand) : /^clav/.test(G) ? diag(kS, 1, 1) : diag(1, 1, 1);
+      if (parent[i] < 0) { P0[i] = [...bind[i]]; off[i] = [...bind[i]]; } else place(i, parent[i]);
     }
-    // surface: moves vertices in bind space, before skinning
+
+    // 1. body surface: moves vertices in bind space, before skinning
     const seg = (a, b) => { const A = bind[id[a]], d = sub(bind[id[b]], A), l = len(d); return { A, d: mul(d, 1 / l), l }; };
+    const soften = x => 1 + .35 * smooth(.15, .7, abs(x));         // bigger changes spread wider, so slopes stay gentle
     const limbs = [];
     for (const s of ['L', 'R']) limbs.push(
-      [rw['thigh' + s], seg(s + '_Thigh', s + '_Calf'), g.thigh, .30, .42], [rw['calf' + s], seg(s + '_Calf', s + '_Foot'), g.calf, .30, .30],
-      [rw['uarm' + s], seg(s + '_UpperArm', s + '_Forearm'), g.uarm, .38, .45], [rw['farm' + s], seg(s + '_Forearm', s + '_Hand'), g.farm, .25, .38]);
+      [rw['thigh' + s], seg(s + '_Thigh', s + '_Calf'), g.thigh, .30, .42 * soften(g.thigh)], [rw['calf' + s], seg(s + '_Calf', s + '_Foot'), g.calf, .30, .30 * soften(g.calf)],
+      [rw['uarm' + s], seg(s + '_UpperArm', s + '_Forearm'), g.uarm, .38, .45 * soften(g.uarm)], [rw['farm' + s], seg(s + '_Forearm', s + '_Hand'), g.farm, .25, .38 * soften(g.farm)]);
     const cc = [[rw.chestL, bind[id.Skn_L_Chest_Cj_01]], [rw.chestR, bind[id.Skn_R_Chest_Cj_01]]];
-    for (let v = 0; v < V; v++) {
-      const t = data.tag[v], o = v * 3; let x = base[o], y = base[o + 1], z = base[o + 2];
-      if (t === 1 || t === 4) {
-        const x0 = x, y0 = y, z0 = z;
-        const T = rw.torso[v] + rw.chestL[v] + rw.chestR[v], legs = rw.thighL[v] + rw.thighR[v], ax = T + legs;
-        if (ax > 0) {
-          const e = ax * (g.waist * gauss(y0, .925, .055) + g.hips * gauss(y0, .80, .075) + g.ribs * gauss(y0, 1.04, .07));
-          x += x0 * e; z += (z0 - .005) * e * .7;
-          if (z0 < 0) { const b = gauss(abs(x0), .062, .05) * gauss(y0, .775, .055) * smooth(0, -.06, z0) * ax; z -= g.glutes * b; x += Math.sign(x0) * g.glutes * .25 * b; }
-          if (t === 1) z += g.belly * belly[v]; 
-          else z += g.belly * gauss(x0, 0, .065) * gauss(y0, .872, .05) * smooth(.005, .05, z0) * T;
-        }
-        for (const [w, s, a, c, r] of limbs) {
-          const k = w[v]; if (k < .004 || !a) continue;
-          const dx = x0 - s.A[0], dy = y0 - s.A[1], dz = z0 - s.A[2], h = dx * s.d[0] + dy * s.d[1] + dz * s.d[2], e = a * k * gauss(h / s.l, c, r);
-          x += (dx - h * s.d[0]) * e; y += (dy - h * s.d[1]) * e; z += (dz - h * s.d[2]) * e;
-        }
-        for (const [w, c] of cc) if (w[v] > .004) { const e = w[v] * g.chest; x += (x0 - c[0]) * e * .7; y += (y0 - c[1]) * e; z += (z0 - c[2]) * e; }
-        if (rw.neck[v]) { const e = g.neck * rw.neck[v]; x += x0 * e; z += (z0 + .03) * e; }
+    const wW = .055 * soften(g.waist), wH = .075 * soften(g.hips), wR = .07 * soften(g.ribs), wB = .05 * (1 + 6 * max(g.belly - .03, 0));
+    for (const v of bodyV) {
+      const o = v * 3, x0 = base[o], y0 = base[o + 1], z0 = base[o + 2]; let x = x0, y = y0, z = z0;
+      const ax = trunk[v];
+      if (ax > 0) {
+        const e = ax * (g.waist * gauss(y0, .925, wW) + g.hips * gauss(y0, .80, wH) + g.ribs * gauss(y0, 1.04, wR));
+        x += x0 * e; z += (z0 - .005) * e * .7;
+        if (z0 < 0) { const b = gauss(abs(x0), .062, .05) * gauss(y0, .775, .055) * smooth(0, -.06, z0) * ax; z -= g.glutes * b; x += Math.sign(x0) * g.glutes * .25 * b; }
+        if (g.belly) { const b = gauss(x0, 0, wB + .015) * gauss(y0, .872, wB) * smooth(.005, .05, z0) * rw.torso[v]; z += g.belly * b; y -= max(g.belly - .03, 0) * .25 * b; }
       }
+      for (const [w, s, a, c, r] of limbs) {
+        const k = w[v]; if (k < .004 || !a) continue;
+        const dx = x0 - s.A[0], dy = y0 - s.A[1], dz = z0 - s.A[2], h = dx * s.d[0] + dy * s.d[1] + dz * s.d[2], e = a * k * gauss(h / s.l, c, r);
+        x += (dx - h * s.d[0]) * e; y += (dy - h * s.d[1]) * e; z += (dz - h * s.d[2]) * e;
+      }
+      for (const [w, c] of cc) if (w[v] > .004) { const e = w[v] * g.chest; x += (x0 - c[0]) * e * .7; y += (y0 - c[1]) * e; z += (z0 - c[2]) * e; }
+      if (rw.neck[v]) { const e = g.neck * rw.neck[v]; x += x0 * e; z += (z0 + .03) * e; }
       out[o] = x; out[o + 1] = y; out[o + 2] = z;
     }
+    for (const v of bodyV) { const o = v * 3, q = restOf(v, out[o], out[o + 1], out[o + 2]); bodyMove[o] = q[0] - base[o]; bodyMove[o + 1] = q[1] - base[o + 1]; bodyMove[o + 2] = q[2] - base[o + 2]; }
+
+    // 2. garment joints ride on that surface; far from the body they keep hanging from their parent
+    for (let i = 0; i < N; i++) if (garment.has(i)) {
+      place(i, parent[i]);
+      const n = wrapV.length + i, a = wrap.hold[n]; if (!a) continue;
+      P0[i] = mix(P0[i], add(bind[i], surfaceMove(n)), a); off[i] = sub(P0[i], P0[parent[i]]);
+    }
+    // 3. garment surface: same rule per vertex, solved back through the garment's own bones
+    for (let n = 0; n < wrapV.length; n++) {
+      const v = wrapV[n], o = v * 3, a = wrap.hold[n], b = [base[o], base[o + 1], base[o + 2]]; let d = [0, 0, 0];
+      if (a) {
+        const m = surfaceMove(n), r = restOf(v, ...b), A = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+        for (let k = 0; k < 4; k++) { const w = data.jw[v * 4 + k] / 255; if (w) { const q = S[data.ji[v * 4 + k]]; for (let c = 0; c < 9; c++) A[c] += w * q[c]; } }
+        d = mulS(inv3(A), [0, 1, 2].map(c => a * (b[c] + m[c] - r[c])));
+      }
+      for (let c = 0; c < 3; c++) out[o + c] = b[c] + d[c];
+    }
+    girth = {}; measure();
     // leg rig numbers used by the gait
     const H = P0[id.L_Thigh], K = P0[id.L_Calf], A = P0[id.L_Foot];
     rig = { l1: len(sub(K, H)), l2: len(sub(A, K)), ankle: bind[id.L_Foot], ballZ: bind[id.L_Toe0][2] + .004, heelZ: -.05, lift: (H[1] - A[1]) - (bind[id.L_Thigh][1] - bind[id.L_Foot][1]) };
@@ -180,7 +330,8 @@ export function createEngine(meta, data) {
     gp.T = lerp(1.75, .82, u('tempo')) * sqrt(k);
     gp.sway = lerp(.25, 1.9, u('sway')); gp.arm = lerp(.15, 1.75, u('swing')); gp.bob = lerp(.3, 1.9, u('bounce'));
     gp.post = lerp(.075, -.075, u('posture'));
-    gp.width = .036 + max(girth.thigh, 0) * .055 + max(girth.hips, 0) * .03;
+    gp.T *= 1 + .10 * max(p.mass, 0) / 100;       // weight slows the step
+    gp.width = lerp(.062, .004, u('line')) + girth.apart;
   }
   // foot pitch (rad, + = toes up) while on the ground
   const stancePitch = f => .30 * (gp.L / .75) * (1 - smooth(0, .085, f)) - .72 * (gp.L / .75) ** .6 * smooth(.33, .66, f) ** 1.15;
@@ -196,7 +347,7 @@ export function createEngine(meta, data) {
     const a = stanceAnkle(BETA), a0 = stanceAnkle(BETA - e), b = stanceAnkle(0), b1 = stanceAnkle(e);
     const h = (i, k = 1) => { const m0 = (a[i] - a0[i]) / e * D * k, m1 = (b1[i] - b[i]) / e * D * k, s2 = s * s, s3 = s2 * s; return (2 * s3 - 3 * s2 + 1) * a[i] + (s3 - 2 * s2 + s) * m0 + (3 * s2 - 2 * s3) * b[i] + (s3 - s2) * m1; };
     const th = lerp(a[2] - .12 * sin(PI * min(s * 2.2, 1)), b[2] + .03, smooth(.08, .92, s));
-    return [h(0, .55) + .040 * sin(PI * s ** .62) ** 2, h(1), th];
+    return [h(0, .55) + .036 * sin(PI * min(s * (1.55 - .55 * s), 1)) ** 2, h(1), th];
   }
   const bob = f => -.0105 * gp.bob * cos(4 * PI * (f - .055));    // lowest just after each heel strike
   const pelvisQ = f => {
@@ -208,7 +359,7 @@ export function createEngine(meta, data) {
   // Highest pelvis that lets both legs reach the ground through the whole cycle.
   function solveHeight() {
     readGait();
-    const reach = (rig.l1 + rig.l2) * .9985, pel = P0[id.Pelvis]; let y = 9;
+    const reach = (rig.l1 + rig.l2) * .997, pel = P0[id.Pelvis]; let y = 9;
     for (let i = 0; i < 96; i++) {
       const f = i / 96, q = pelvisQ(f);
       for (const s of [1, -1]) {
@@ -249,9 +400,9 @@ export function createEngine(meta, data) {
     // arms
     for (const s of [1, -1]) {
       const L = s > 0 ? 'L_' : 'R_', c = o => s * c1(o), A = gp.arm * (gp.L / .75) ** .5;
-      const down = .50 - max(girth.uarm, 0) * .28 - max(girth.hips, 0) * .55 - max(girth.waist, 0) * .15 - max(girth.ribs, 0) * .5;
+      const down = girth.down;
       const sw = w * (A * .31 * c(.035) + .035) + iw * (.035 + .012 * br);
-      const el = -(w * (.17 + A * (.09 - .12 * c(.11))) + iw * (.17 + .015 * br));
+      const el = -(w * (.10 + A * (.13 - .13 * c(.11))) + iw * (.17 + .015 * br));
       local[id[L + 'Clavicle']] = qmul(ry(-s * w * .05 * A * c(.03)), rz(s * (-.015 + .012 * br * iw + w * .012 * c2(.1))));
       // the swing acts in the torso frame, on the already lowered arm
       local[id[L + 'UpperArm']] = qmul(rx(sw), qmul(rz(-s * (down + w * .03 * c(.3))), ry(-s * .12)));
@@ -271,7 +422,7 @@ export function createEngine(meta, data) {
       W[i] = add(W[q], qrot(Q[q], off[i]));
       if (i === id.Neck1) { Q[i] = nlerp(Q[q], [...ID], .55); continue; }
       if (i === id.Head1) {                      // the head stays level and looks ahead
-        const look = qmul(ry(iw * .10 * sh2 - w * .025 * c1(.1)), qmul(rz(iw * .03 * sh + w * .015 * c1(.3)), rx(.035 + w * .012 * c2(.2) - post * .15)));
+        const look = qmul(ry(iw * .10 * sh2 - w * .025 * c1(.1)), qmul(rz(iw * .03 * sh + w * .015 * c1(.3)), rx(.05 + w * .010 * c2(.2) - post * .15)));
         Q[i] = nlerp(Q[q], look, .92); continue;
       }
       if (legSet.has(i)) { if (i === id.L_Thigh) leg(1, w); if (i === id.R_Thigh) leg(-1, w); if (!legDone.has(i)) Q[i] = Q[q]; if (legDone.has(i)) Q[i] = legQ[i]; continue; }
@@ -284,8 +435,8 @@ export function createEngine(meta, data) {
   function leg(s, w) {
     const L = s > 0 ? 'L_' : 'R_', T = id[L + 'Thigh'], C = id[L + 'Calf'], F = id[L + 'Foot'], O = id[L + 'Toe0'];
     const H = W[T], ph = s > 0 ? phase : phase + .5, a = footPath(ph), f = ph % 1;
-    const stand = [s * (.074 + gp.width * .4 + max(girth.hips, 0) * .05), rig.ankle[1] + SOLE, s > 0 ? .012 : -.03];
-    const A = mix(stand, [s * (gp.width + .012 * (f > BETA ? sin(PI * (f - BETA) / (1 - BETA)) : 0)), a[0], a[1]], w), th = a[2] * w;
+    const stand = [s * (.088 + girth.apart * .9 + (P0[id.L_Thigh][0] - bind[id.L_Thigh][0]) * .6), rig.ankle[1] + SOLE, s > 0 ? .012 : -.03];
+    const A = mix(stand, [s * (gp.width + max(.012, .056 - 2 * gp.width) * (f > BETA ? sin(PI * (f - BETA) / (1 - BETA)) ** 2 : 0)), a[0], a[1]], w), th = a[2] * w;
     const yaw = s * lerp(.16, .07, w), qy = ry(yaw), qf = qmul(qy, rx(-th));
     let d = sub(A, H), D = len(d); const R = rig.l1 + rig.l2;
     if (D > R * .9995) { d = mul(d, R * .9995 / D); D = R * .9995; }
@@ -362,25 +513,26 @@ export function createEngine(meta, data) {
     if (/_[LR]_Cape_C_01$/.test(n)) c.drop = rz(n.includes('_L_') ? -.2 : .2);   // the cape settles with the lowered arms
     sim.push(c);
   }
-  const simRoots = new Set(sim.map(c => c.i));
+  sim.forEach(c => simRoots.add(c.i));
   { const mark = i => { if (simRoots.has(i)) return; animated.push(i); kids[i].forEach(mark); }; mark(0); animated.sort((a, b) => a - b); }
   // rigid bones hanging off simulated ones
   const trailing = []; for (let i = 0; i < N; i++) if (!simRoots.has(i) && !animated.includes(i)) trailing.push(i);
 
   let caps = [];
   function colliders() {
-    const g = girth, a = (n, r) => [W[id[n]], r], C = (A, B) => ({ a: A[0], ra: A[1], b: B[0], rb: B[1] });
+    const k = n => slices[n].k, a = (n, r) => [W[id[n]], r], C = (A, B) => ({ a: A[0], ra: A[1], b: B[0], rb: B[1] });
     caps = [];
-    for (const L of ['L_', 'R_']) {
-      const th = .064 * (1 + g.thigh), ca = .044 * (1 + g.calf);
-      caps.push(C(a(L + 'Thigh', th + .012 + max(g.glutes, 0) * .6), a(L + 'Calf', .046)), C(a(L + 'Calf', ca + .004), a(L + 'Foot', .036)),
-        C(a(L + 'UpperArm', .036 * (1 + g.uarm)), a(L + 'Forearm', .032)), C(a(L + 'Forearm', .034), a(L + 'Hand', .030)));
+    for (const s of ['L', 'R']) {
+      const L = s + '_', knee = .046 * (.5 + .25 * (k('thigh' + s) + k('calf' + s)));
+      caps.push(C(a(L + 'Thigh', .076 * (.4 * k('hips') + .6 * k('thigh' + s))), a(L + 'Calf', knee)), C(a(L + 'Calf', .048 * k('calf' + s)), a(L + 'Foot', .036)),
+        C(a(L + 'UpperArm', .036 * k('uarm' + s)), a(L + 'Forearm', .032 * k('farm' + s))), C(a(L + 'Forearm', .034 * k('farm' + s)), a(L + 'Hand', .030)));
     }
-    const pel = a('Pelvis', 0), up = v => qrot(Q[id.Pelvis], v), s4 = W[id.Spine4], q4 = Q[id.Spine4], X = .03 * (1 + g.hips);
-    caps.push(C([add(pel[0], up([X, -.03, -.025])), .088 * (1 + g.hips * .6) + g.glutes * .5], [add(pel[0], up([-X, -.03, -.025])), .088 * (1 + g.hips * .6) + g.glutes * .5]),
-      C([W[id.Spine], .066 * (1 + g.waist)], [s4, .070 * (1 + g.ribs)]),
-      C([add(s4, qrot(q4, [.035, .07, -.012])), .066], [add(s4, qrot(q4, [-.035, .07, -.012])), .066]));
+    const at = (n, v) => add(W[id[n]], qrot(Q[id[n]], v)), kh = k('hips'), kr = k('ribs'), X = P0[id.L_Thigh][0] * .43, SX = P0[id.L_UpperArm][0] * .45;
+    caps.push(C([at('Pelvis', [X, -.03, -.025 * kh]), .088 * kh], [at('Pelvis', [-X, -.03, -.025 * kh]), .088 * kh]),
+      C([W[id.Spine], .066 * k('waist')], [W[id.Spine4], .070 * kr]), C([at('Spine4', [SX, .07, -.012]), .066 * kr], [at('Spine4', [-SX, .07, -.012]), .066 * kr]));
+    for (const o of chestSoft) { const c = add(add(W[o.ai], qrot(Q[o.ai], sub(P0[o.b[0]], P0[o.ai]))), add(qrot(Q[o.ai], [0, -.005, .035 * (1 + g_(o))]), o.d)); caps.push({ a: c, ra: .044 * (1 + g_(o)), b: c, rb: .044 * (1 + g_(o)) }); }
   }
+  const chestSoft = soft.slice(0).filter(o => o.a === 'Spine4'), g_ = () => .20 * p.chest / 100;
   function collide(x, r) {
     for (const c of caps) {
       const dx = c.b[0] - c.a[0], dy = c.b[1] - c.a[1], dz = c.b[2] - c.a[2];
@@ -392,7 +544,7 @@ export function createEngine(meta, data) {
   }
   function stepCloth(dt) {
     const reset = dt > .12, n = reset ? 1 : clamp(Math.ceil(dt * 110), 1, 5), h = reset ? .008 : dt / n;
-    const loose = lerp(1.9, .45, p.cloth / 100), wind = p.wind / 100, headS = S[id.Head1][0];
+    const loose = lerp(1.9, .45, p.cloth / 100), wind = p.wind / 100;
     colliders();
     for (let k = 0; k < n; k++) {
       const t = time - dt + h * (k + 1), gust = .6 + .4 * sin(t * 1.3) + .25 * sin(t * 3.1 + 1);
@@ -400,7 +552,7 @@ export function createEngine(meta, data) {
         const i = c.i, q = parent[i];
         W[i] = add(W[q], qrot(Q[q], off[i]));
         let qp = Q[q]; if (c.drop) qp = qmul(qp, c.drop);
-        const l = c.l * (grp[i] === 'head' ? headS : 1), rest = qrot(qp, c.dir), tx = add(W[i], mul(rest, l));
+        const sd = mulS(S[i], c.dir), sl = len(sd), l = c.l * sl, rest = qrot(qp, mul(sd, 1 / sl)), tx = add(W[i], mul(rest, l));
         if (!c.x || reset) { c.x = tx; c.v = [0, 0, 0]; c.t = tx; }
         else {
           const air = [wind * gust * .7 * sin(t * .8 + W[i][1] * 5) * c.air, wind * .25 * sin(t * 4 + i) * c.air, -(speed * .55 + wind * 2.6 * gust) * c.air];
@@ -443,9 +595,9 @@ export function createEngine(meta, data) {
   function step(dt, m) { pose(dt); stepSoft(max(dt, 1e-4)); stepCloth(max(dt, 1e-4)); if (m) write(m); }
   reshape();
   return {
-    p, reshape, regait: solveHeight, step, bellyOffset, positions: out, belly, id, W, Q, soft,
+    p, reshape, regait: solveHeight, step, bellyOffset, positions: out, normals: nor, turnNormals, belly, id, W, Q, soft,
     get speed() { return speed; }, get scale() { return scale; }, get phase() { return phase; }, set phase(v) { phase = lastPhase = v; },
     settle(m) { for (let i = 0; i < 90; i++) step(1 / 60, m); },
-    headY: () => P0[id.Head1][1] + .15, setWalk(w) { walkW = w; },
+    get tall() { return (P0[id.Head1][1] + rig.lift + .2 * S[id.Head1][0]) * scale; }, slices, P0, S, get girth() { return girth; }, setWalk(w) { walkW = w; },
   };
 }
