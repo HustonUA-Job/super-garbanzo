@@ -5,6 +5,8 @@
 //   skin(v) = P + Q · S · (v − bindPos)
 // where S is the bone's own (non-inherited) stretch. Local bone axes never matter.
 
+import { GAIT } from './gait.js';
+
 /* ---------- small maths ---------- */
 const { sin, cos, PI, sqrt, exp, abs, min, max, hypot } = Math;
 export const clamp = (x, a, b) => max(a, min(b, x));
@@ -53,7 +55,7 @@ export const DEFAULTS = {
   torso: 0, waist: 0, belly: 0,
   hips: 0, glutes: 0, thighs: 0, calves: 0, legLen: 0,
   harmony: 60,
-  walk: 1, tempo: 44, stride: 66, sway: 48, swing: 20, bounce: 34, posture: 64, line: 82,
+  walk: 1, tempo: 62, stride: 78, sway: 52, swing: 30, bounce: 36, posture: 62, line: 84,
   soft: 45, amp: 50, damp: 45, cloth: 50, wind: 15,
 };
 
@@ -317,12 +319,12 @@ export function createEngine(meta, data) {
     girth = {}; measure();
     // leg rig numbers used by the gait
     const H = P0[id.L_Thigh], K = P0[id.L_Calf], A = P0[id.L_Foot];
-    rig = { l1: len(sub(K, H)), l2: len(sub(A, K)), ankle: bind[id.L_Foot], ballZ: bind[id.L_Toe0][2] + .004, heelZ: -.05, lift: (H[1] - A[1]) - (bind[id.L_Thigh][1] - bind[id.L_Foot][1]) };
+    rig = { l1: len(sub(K, H)), l2: len(sub(A, K)), ankle: bind[id.L_Foot], ballZ: bind[id.L_Toe0][2] + .004, heelZ: -.05, tipZ: bind[id.L_Toe0][2] + .055, lift: (H[1] - A[1]) - (bind[id.L_Thigh][1] - bind[id.L_Foot][1]) };
     solveHeight();
   }
 
   /* ---------- gait ---------- */
-  const BETA = .61, SOLE = .0026;                // stance share of the cycle; sole thickness below y = 0
+  const BETA = .61, AHEAD = .245, SOLE = .0026;                // stance share of the cycle; sole thickness below y = 0
   const gp = {};                                 // gait parameters in real units
   function readGait() {
     const u = k => p[k] / 100, k = (rig.l1 + rig.l2) / .66;
@@ -333,38 +335,63 @@ export function createEngine(meta, data) {
     gp.T *= 1 + .10 * max(p.mass, 0) / 100;       // weight slows the step
     gp.width = lerp(.062, .004, u('line')) + girth.apart;
   }
-  // foot pitch (rad, + = toes up) while on the ground
-  const stancePitch = f => .30 * (gp.L / .75) * (1 - smooth(0, .085, f)) - .72 * (gp.L / .75) ** .6 * smooth(.33, .66, f) ** 1.15;
+  // Captured human curves, looked up by gait phase. cur.arm[0](f) is the arm's rotation about x, and so on.
+  const TAB = 256, cur = {};
+  for (const k in GAIT) if (Array.isArray(GAIT[k])) cur[k] = GAIT[k].map(c => {
+    const t = Float32Array.from({ length: TAB + 1 }, (_, i) => { let y = c[0]; for (let h = 1; h * 2 < c.length; h++) y += c[h * 2 - 1] * cos(2 * PI * h * i / TAB) + c[h * 2] * sin(2 * PI * h * i / TAB); return y; });
+    return f => { const x = (f - Math.floor(f)) * TAB, i = x | 0; return t[i] + (t[i + 1] - t[i]) * (x - i); };
+  });
+  const rvec = (v, f, a = 1, b = a, c = a) => { const x = v[0](f) * a, y = v[1](f) * b, z = v[2](f) * c, l = hypot(x, y, z); return l < 1e-7 ? ID : qaxis([x / l, y / l, z / l], l); };
+  const strideK = () => gp.L / .9;
+
+  // foot pitch (rad, + = toes up). High heels start already pointed, so both ends of the roll are smaller than barefoot.
+  // The capture is a slower, barefoot walk: its stance is a little longer, and heels lift the back foot sooner.
+  const warp = f => f + .035 * sin(PI * f) ** 2;
+  const pitch = f => {
+    f -= Math.floor(f); const t = cur.pitch[0](warp(f)) + .004, k = strideK() ** .5;
+    return (t > 0 ? t * .60 * k : t * .80) * k - .20 * k * smooth(.42, .63, f) * (1 - smooth(.56, .80, f));
+  };
   function stanceAnkle(f) {
-    const th = stancePitch(f), a = rig.ankle, z = gp.L * (BETA * .47 - f), pz = th > 0 ? rig.heelZ : rig.ballZ;
+    const th = pitch(f), a = rig.ankle, z = gp.L * (AHEAD - f), pz = th > 0 ? rig.heelZ : rig.ballZ;
     const dy = a[1], dz = a[2] - pz, c = cos(th), s = sin(th);
     return [SOLE + dy * c + dz * s, z + pz + dz * c - dy * s, th];
   }
+  // swing: a curve that leaves and meets the ground at walking speed, plus what a real leg does in between
+  const E = .004, D = 1 - BETA;
+  const span = (at, i, s) => { const a = at(BETA)[i], b = at(1)[i], m0 = (a - at(BETA - E)[i]) / E * D, m1 = (at(1 + E)[i] - b) / E * D, s2 = s * s, s3 = s2 * s; return (2 * s3 - 3 * s2 + 1) * a + (s3 - 2 * s2 + s) * m0 + (3 * s2 - 2 * s3) * b + (s3 - s2) * m1; };
+  let lift = 0;                                  // extra swing height that keeps this shoe clear of the floor
+  const human = f => [cur.ank[0](warp(f % 1)), cur.ank[1](warp(f % 1))];
+  const extra = [0, 1].map(i => Float32Array.from({ length: 65 }, (_, n) => human(BETA + D * n / 64)[i] - span(human, i, n / 64)));
+  const more = (i, s) => { const x = clamp(s, 0, 1) * 64, n = min(x | 0, 63); return lerp(extra[i][n], extra[i][n + 1], x - n); };
   function footPath(f) {                         // → [ankle y, ankle z, pitch]
     f -= Math.floor(f);
     if (f <= BETA) return stanceAnkle(f);
-    const s = (f - BETA) / (1 - BETA), D = 1 - BETA, e = .004;
-    const a = stanceAnkle(BETA), a0 = stanceAnkle(BETA - e), b = stanceAnkle(0), b1 = stanceAnkle(e);
-    const h = (i, k = 1) => { const m0 = (a[i] - a0[i]) / e * D * k, m1 = (b1[i] - b[i]) / e * D * k, s2 = s * s, s3 = s2 * s; return (2 * s3 - 3 * s2 + 1) * a[i] + (s3 - 2 * s2 + s) * m0 + (3 * s2 - 2 * s3) * b[i] + (s3 - s2) * m1; };
-    const th = lerp(a[2] - .12 * sin(PI * min(s * 2.2, 1)), b[2] + .03, smooth(.08, .92, s));
-    return [h(0, .55) + .036 * sin(PI * min(s * (1.55 - .55 * s), 1)) ** 2, h(1), th];
+    const s = (f - BETA) / D, leg = rig.l1 + rig.l2, at = x => stanceAnkle(x > .9 ? x - 1 : x);
+    return [span(at, 0, s) + more(0, s) * leg + lift * sin(PI * s) ** 2, span(at, 1, s) + more(1, s) * leg * lerp(1, .1, smooth(.45, .95, s)), pitch(f)];
   }
-  const bob = f => -.0105 * gp.bob * cos(4 * PI * (f - .055));    // lowest just after each heel strike
-  const pelvisQ = f => {
-    const y = -.115 * gp.sway * (gp.L / .75) * cos(2 * PI * f), z = .062 * gp.sway * cos(2 * PI * (f - .25)), x = .045 + .012 * cos(4 * PI * (f - .1));
-    return qmul(ry(y), qmul(rz(z), rx(x)));
-  };
-  const pelvisX = f => .0125 * gp.sway * cos(2 * PI * (f - .29));
+  // height of the lowest point of the sole, for a foot path sample
+  const soleLow = ([y, , th], roll = 1) => { const a = rig.ankle, c = cos(th), k = sin(th); return y - a[1] * c + min(...[rig.heelZ, lerp(rig.ballZ, rig.tipZ, roll)].map(z => (z - a[2]) * k)); };
+  function solveLift() {
+    lift = 0; let need = 0;
+    for (let i = 6; i <= 16; i++) { const s = i / 20, g = sin(PI * s) ** 2; need = max(need, (SOLE + .013 * g ** .5 - soleLow(footPath(BETA + D * s), smooth(.1, .7, s))) / g); }
+    lift = need;
+  }
+  const legLen = () => rig.l1 + rig.l2;
+  const bob = f => cur.pos[1](f) * legLen() * gp.bob;
+  const pelvisQ = f => qmul(rvec(cur.pel, f, .8, 1.35 * gp.sway * strideK(), 2.6 * gp.sway), rx(.035));
+  const pelvisX = f => cur.pos[0](f) * legLen() * .62 * gp.sway;
+  const pelvisZ = f => cur.pos[2](f) * legLen() * .55;
   let walkY = 0, standY = 0;
   // Highest pelvis that lets both legs reach the ground through the whole cycle.
   function solveHeight() {
-    readGait();
+    readGait(); solveLift();
     const reach = (rig.l1 + rig.l2) * .997, pel = P0[id.Pelvis]; let y = 9;
     for (let i = 0; i < 96; i++) {
       const f = i / 96, q = pelvisQ(f);
       for (const s of [1, -1]) {
+        if ((s > 0 ? f : (f + .5) % 1) > BETA) continue;   // the swing leg simply straightens (see leg)
         const h = qrot(q, sub(P0[id[s > 0 ? 'L_Thigh' : 'R_Thigh']], pel)), a = footPath(s > 0 ? f : f + .5);
-        const dx = h[0] + pelvisX(f) - s * gp.width, dz = h[2] - a[1];
+        const dx = h[0] + pelvisX(f) - s * gp.width, dz = h[2] + pelvisZ(f) - a[1];
         y = min(y, a[0] + sqrt(max(reach * reach - dx * dx - dz * dz, .01)) - h[1] - bob(f));
       }
     }
@@ -373,44 +400,57 @@ export function createEngine(meta, data) {
 
   const Q = bones.map(() => [...ID]), W = bones.map(b => [...b[2]]);
   let phase = .1, time = 0, walkW = 1, speed = 0;
+  let turn = 0, plant = 0, plantZ = 0, upper = 1;  // step in or out of the walk: direction, planted foot, its place; upper-body blend
+  let plantX = 0, tick = 0;
+  // How far each foot still stands from its ideal place. It is only made up while that foot is in the air.
+  const off0 = { 1: { x: 0, z: 0, k: 0 }, [-1]: { x: 0, z: 0, k: 0 } };
+  let part = .3;                                 // share of a cycle the first or last step takes, so that the planted foot ends in place
   const local = new Array(N).fill(null);
   const animated = [];                           // bones driven by the pose, parents first
   const isSim = new Array(N).fill(false);
 
   function pose(dt) {
-    time += dt; readGait();
-    walkW = clamp(walkW + (p.walk ? 1 : -1) * dt / .7, 0, 1);
-    const w = smooth(0, 1, walkW), iw = 1 - w;
-    phase = (phase + dt / gp.T) % 1; speed = gp.L / gp.T * w;
-    const f = phase, tau = 2 * PI, c1 = o => cos(tau * (f - o)), c2 = o => cos(2 * tau * (f - o));
+    time += dt; tick = dt; readGait();
+    // Starting and stopping are real steps: one foot stays planted while the other swings to its place.
+    const before = phase; if (walkW > 0) phase = (phase + dt / gp.T) % 1;
+    if (!turn && p.walk && walkW === 0 && upper < .03) { turn = 1; plant = -1; plantZ = 0; plantX = standX(-1) + off0[-1].x; phase = BETA; part = clamp(2 * (AHEAD - BETA + .5 + rig.ankle[2] / gp.L), .2, .4); }
+    if (!turn && !p.walk && walkW === 1) for (const [s, at] of [[-1, BETA], [1, BETA - .5]]) if ((phase - at + 1) % 1 < .25 && (before - at + 1) % 1 > .75) { turn = -1; plant = s; plantX = s * gp.width + off0[s].x; plantZ = footPath(s > 0 ? phase : phase + .5)[1]; part = clamp(2 * plantZ / gp.L, .2, .4); }
+    if (turn) { walkW = clamp(walkW + turn * dt / (part * gp.T), 0, 1); }
+    const w = smooth(0, 1, walkW); speed = gp.L / gp.T * w;
+    if (turn) { plantZ -= speed * dt; if (walkW === 0 || walkW === 1) {
+      const o = off0[plant], end = footPath(plant > 0 ? phase : phase + .5)[1];
+      o.x = plantX - (walkW ? plant * gp.width : standX(plant)); o.z = plantZ - (walkW ? end : 0); o.k = 0; turn = 0;
+    } }
+    upper += (w - upper) * (1 - exp(-dt * 7)); if (abs(w - upper) < 1e-4) upper = w;
+    const f = phase, uw = upper, iw = 1 - uw;
     const br = sin(time * 1.55), sh = sin(time * .55), sh2 = sin(time * .37 + 1);
 
     // pelvis
-    const qi = qmul(ry(.05 * sh2), qmul(rz(.035 + .012 * sh), rx(.02)));
-    const px = lerp(.012 + .006 * sh, pelvisX(f), w), py = lerp(standY - .006 + .001 * br, walkY + bob(f), w), pz = lerp(-.004, .006 * c2(.18), w);
-    Q[id.Pelvis] = nlerp(qi, pelvisQ(f), w); W[id.Pelvis] = [px, py, pz];
+    const qi = qmul(ry(.035 * sh2), qmul(rz(.010 + .010 * sh), rx(.012)));
+    const px = lerp(.003 + .005 * sh, pelvisX(f), w), py = lerp(standY - .003 + .0008 * br, walkY + bob(f), w), pz = lerp(-.002, pelvisZ(f), w);
+    Q[id.Pelvis] = nlerp(qi, pelvisQ(f), uw); W[id.Pelvis] = [px, py, pz];
 
-    // spine counter-rotation, spread over three bones
-    const cy = w * .20 * gp.sway * (gp.L / .75) * c1(.03) + iw * -.04 * sh2, cz = -w * .092 * gp.sway * c1(.27) - iw * (.045 + .014 * sh), post = gp.post;
-    const cxw = w * (.012 * c2(.16)) - iw * .012 * br;
-    local[id.Spine] = qmul(ry(cy * .25), qmul(rz(cz * .4), rx(-.035 + cxw * .3 + post * .3)));
-    local[id.Spine2] = qmul(ry(cy * .35), qmul(rz(cz * .35), rx(-.012 + cxw * .3 + post * .5)));
-    local[id.Spine4] = qmul(ry(cy * .40), qmul(rz(cz * .25), rx(cxw * .4 + post * .6)));
+    // spine: the captured chest-against-pelvis motion, spread over three bones
+    const post = gp.post, k = uw * strideK();
+    const cx = cur.chest[0](f) * k - iw * .012 * br, cy = cur.chest[1](f) * 1.45 * gp.sway * k - iw * .03 * sh2, cz = cur.chest[2](f) * 2.5 * gp.sway * uw - iw * (.012 + .012 * sh);
+    local[id.Spine] = qmul(ry(cy * .25), qmul(rz(cz * .4), rx(-.030 + cx * .3 + post * .3)));
+    local[id.Spine2] = qmul(ry(cy * .35), qmul(rz(cz * .35), rx(-.010 + cx * .3 + post * .5)));
+    local[id.Spine4] = qmul(ry(cy * .40), qmul(rz(cz * .25), rx(cx * .4 + post * .6)));
 
-    // arms
+    // arms: captured swing with its natural lag; the elbow follows the shoulder, the wrist follows the elbow
     for (const s of [1, -1]) {
-      const L = s > 0 ? 'L_' : 'R_', c = o => s * c1(o), A = gp.arm * (gp.L / .75) ** .5;
-      const down = girth.down;
-      const sw = w * (A * .31 * c(.035) + .035) + iw * (.035 + .012 * br);
-      const el = -(w * (.10 + A * (.13 - .13 * c(.11))) + iw * (.17 + .015 * br));
-      local[id[L + 'Clavicle']] = qmul(ry(-s * w * .05 * A * c(.03)), rz(s * (-.015 + .012 * br * iw + w * .012 * c2(.1))));
-      // the swing acts in the torso frame, on the already lowered arm
-      local[id[L + 'UpperArm']] = qmul(rx(sw), qmul(rz(-s * (down + w * .03 * c(.3))), ry(-s * .12)));
+      const L = s > 0 ? 'L_' : 'R_', ph = s > 0 ? f : f + .5, A = gp.arm * strideK() ** .5 * uw;
+      const side = q => s > 0 ? q : [q[0], -q[1], -q[2], q[3]];   // right arm: mirrored, half a cycle later
+      const pose = qmul(rz(-s * girth.down), ry(-s * .12)), rest = qmul(rx(.02 + .10 * uw + iw * (.012 + .010 * br)), pose);
+      local[id[L + 'Clavicle']] = qmul(side(rvec(cur.clav, ph, 1.6 * uw)), rz(s * (-.015 + .010 * br * iw)));
+      local[id[L + 'UpperArm']] = qmul(side(rvec(cur.arm, ph, 4.2 * A, 1.3 * A, .9 * A)), rest);
+      const bend = .15 * iw + .012 * br * iw + uw * .05 + A * (.24 + 1.35 * (cur.elbow[0](ph) - GAIT.elbow[0][0]));
       const hinge = [.75, s * .66, 0];           // elbow axis, perpendicular to the A-pose arm
-      local[id[L + 'Forearm']] = qmul(qaxis(hinge, el), rz(-s * .05));
-      local[id[L + 'Hand']] = qmul(rx(w * .13 * A * c(.17)), rz(-s * (.03 + .03 * w * c(.2))));
+      local[id[L + 'Forearm']] = qmul(qaxis(hinge, -max(bend, .03)), rz(-s * .05));
+      local[id[L + 'Hand']] = qmul(side(rvec(cur.hand, ph, 2 * A)), qmul(rx(-2.2 * A * cur.arm[0](ph - .09)), rz(-s * .04)));
+      const loose = .06 * A * cur.elbow[0](ph - .12);
       for (let i = 1; i <= 4; i++) {
-        const curl = .13 + i * .035;
+        const curl = .12 + i * .035 + loose * (1 + i * .2);
         [`Finger${i}`, `Finger${i}1`, `Finger${i}2`].forEach((n, j) => { local[id[L + n]] = rz(-s * curl * [.8, 1.25, .9][j]); });
       }
       local[id[L + 'Finger01']] = rz(-s * .12); local[id[L + 'Finger02']] = rz(-s * .16);
@@ -422,7 +462,7 @@ export function createEngine(meta, data) {
       W[i] = add(W[q], qrot(Q[q], off[i]));
       if (i === id.Neck1) { Q[i] = nlerp(Q[q], [...ID], .55); continue; }
       if (i === id.Head1) {                      // the head stays level and looks ahead
-        const look = qmul(ry(iw * .10 * sh2 - w * .025 * c1(.1)), qmul(rz(iw * .03 * sh + w * .015 * c1(.3)), rx(.05 + w * .010 * c2(.2) - post * .15)));
+        const look = qmul(rvec(cur.head, f, .9 * uw, .9 * uw, 1.2 * uw), qmul(ry(iw * .06 * sh2), qmul(rz(iw * .015 * sh), rx(.03 + .02 * uw - post * .15))));
         Q[i] = nlerp(Q[q], look, .92); continue;
       }
       if (legSet.has(i)) { if (i === id.L_Thigh) leg(1, w); if (i === id.R_Thigh) leg(-1, w); if (!legDone.has(i)) Q[i] = Q[q]; if (legDone.has(i)) Q[i] = legQ[i]; continue; }
@@ -432,15 +472,30 @@ export function createEngine(meta, data) {
   const legSet = new Set([...under('L_Thigh'), ...under('R_Thigh')]);
   const legDone = new Set(['L_Thigh', 'L_Calf', 'L_Foot', 'L_Toe0', 'R_Thigh', 'R_Calf', 'R_Foot', 'R_Toe0'].map(n => id[n]));
   const legQ = [];
+  const standX = s => s * (.054 + girth.apart * .9 + (P0[id.L_Thigh][0] - bind[id.L_Thigh][0]) * .6);
   function leg(s, w) {
     const L = s > 0 ? 'L_' : 'R_', T = id[L + 'Thigh'], C = id[L + 'Calf'], F = id[L + 'Foot'], O = id[L + 'Toe0'];
     const H = W[T], ph = s > 0 ? phase : phase + .5, a = footPath(ph), f = ph % 1;
-    const stand = [s * (.088 + girth.apart * .9 + (P0[id.L_Thigh][0] - bind[id.L_Thigh][0]) * .6), rig.ankle[1] + SOLE, s > 0 ? .012 : -.03];
+    const stand = [standX(s), rig.ankle[1] + SOLE, 0];
     const A = mix(stand, [s * (gp.width + max(.012, .056 - 2 * gp.width) * (f > BETA ? sin(PI * (f - BETA) / (1 - BETA)) ** 2 : 0)), a[0], a[1]], w), th = a[2] * w;
-    const yaw = s * lerp(.16, .07, w), qy = ry(yaw), qf = qmul(qy, rx(-th));
+    const o = off0[s];
+    if (turn && s === plant) { A[0] = plantX; A[2] = plantZ; }
+    else if (turn) { o.x *= exp(-10 * tick); o.z *= exp(-10 * tick); A[1] += .014 * sin(PI * walkW); }
+    else if (w && f > BETA) { o.x *= exp(-12 * tick); o.z *= exp(-12 * tick); }
+    else if (!w && abs(o.x) + abs(o.z) > .002) {   // after stopping: one small step brings the last foot home
+      o.k = min(o.k + tick / .42, 1); A[1] += .014 * sin(PI * smooth(0, 1, o.k)) ** 2;
+      const g = 1 - smooth(.1, .9, o.k); A[0] += o.x * g; A[2] += o.z * g; if (o.k === 1) o.x = o.z = o.k = 0;
+    }
+    if (!turn && w) { A[0] += o.x; A[2] += o.z; }
+    if (turn && s !== plant) { A[0] += o.x; A[2] += o.z; }
+    const yaw = s * lerp(.07, .07 + (cur.foot[1](ph) - cur.foot[1](.25)) * .6, w), qy = ry(yaw), qf = qmul(qy, rx(-th)), knee = s * (.05 + .45 * w * cur.thigh[1](ph)) + yaw * .5;
     let d = sub(A, H), D = len(d); const R = rig.l1 + rig.l2;
+    if (f > BETA && w > 0) {                     // swing: ease into a straight leg instead of snapping to it
+      const d0 = R * .975, room = R * .9985 - d0, k = w * sin(PI * (f - BETA) / (1 - BETA)) ** .5;
+      if (D > d0) { const n = lerp(D, d0 + room * (1 - exp(-(D - d0) / room)), min(k * 1.6, 1)); d = mul(d, n / D); D = n; }
+    }
     if (D > R * .9995) { d = mul(d, R * .9995 / D); D = R * .9995; }
-    const u = mul(d, 1 / D), pole = norm([s * (.05 + yaw * .5), 0, 1]), x = norm(cross(u, pole)), fw = cross(x, u);
+    const u = mul(d, 1 / D), pole = [sin(knee), 0, cos(knee)], x = norm(cross(u, pole)), fw = cross(x, u);
     const ca = clamp((rig.l1 ** 2 + D * D - rig.l2 ** 2) / (2 * rig.l1 * D), -1, 1), sa = sqrt(1 - ca * ca);
     const K = add(H, add(mul(u, rig.l1 * ca), mul(fw, rig.l1 * sa * Math.sign(dot(fw, pole)))));
     const rest1 = limbBasis(sub(P0[C], P0[T]), [0, 0, 1]), rest2 = limbBasis(sub(P0[F], P0[C]), [0, 0, 1]);
@@ -498,19 +553,19 @@ export function createEngine(meta, data) {
   const sim = [];
   for (const [n] of bones) {
     const i = id[n]; let c = null;
-    if (/Hair_D_/.test(n)) c = { k: 30, g: 2.2, drag: 2.2, air: .8, r: .012, col: 1, bend: .85 };
-    else if (/B_Hair_D/.test(n)) c = { k: 30, g: 2.2, drag: 2.2, air: .8, r: .012, col: 1, bend: .85 };
+    if (/Hair_D_/.test(n)) c = { k: 30, g: 2.2, drag: 2.2, air: .45, r: .012, col: 1, bend: .85 };
+    else if (/B_Hair_D/.test(n)) c = { k: 30, g: 2.2, drag: 2.2, air: .45, r: .012, col: 1, bend: .85 };
     else if (/Hair_/.test(n)) c = { k: 420, g: .8, drag: 7, air: .35, r: 0, col: 0 };
     else if (/_Ear_/.test(n)) c = { k: 90, g: 3, drag: 2, air: .1, r: 0, col: 0, down: 1 };
     else if (/Cape_B_0[1-3]/.test(n) && /Skn/.test(n)) c = { k: 900, g: 0, drag: 12, air: 0, r: 0, col: 0 };
     else if (/Skn_[LR]_Cape_B/.test(n)) c = { k: 45, g: 5, drag: 2.4, air: .25, r: .012, col: 1 };
-    else if (/Cape_(C|D|E)|Ctr_B_Cape/.test(n)) c = { k: /_0[12]$/.test(n) && !/_[ABE]_0/.test(n.slice(6)) ? 80 : 40, g: 3, drag: 5, air: .5, r: .014, col: 1, inner: 13, bend: .9 };
+    else if (/Cape_(C|D|E)|Ctr_B_Cape/.test(n)) c = { k: /_0[12]$/.test(n) && !/_[ABE]_0/.test(n.slice(6)) ? 110 : 62, g: 2.2, drag: 5, air: .3, r: .014, col: 1, inner: 13, bend: .9 };
     if (!c) continue;
     isSim[i] = true;
     const ks = kids[i].filter(k => dot(sub(bind[k], bind[i]), axisY[i]) > .015);
     c.i = i; c.l = ks.length ? max(...ks.map(k => dot(sub(bind[k], bind[i]), axisY[i]))) : /Ear/.test(n) ? .04 : clamp(len(sub(bind[i], bind[parent[i]])), .04, .19);
     c.dir = norm(axisY[i]); c.x = null; c.v = [0, 0, 0];
-    if (/_[LR]_Cape_C_01$/.test(n)) c.drop = rz(n.includes('_L_') ? -.2 : .2);   // the cape settles with the lowered arms
+    if (/_[LR]_Cape_C_01$/.test(n)) c.drop = rz(n.includes('_L_') ? -.07 : .07);   // the cape settles with the lowered arms
     sim.push(c);
   }
   sim.forEach(c => simRoots.add(c.i));
@@ -598,6 +653,6 @@ export function createEngine(meta, data) {
     p, reshape, regait: solveHeight, step, bellyOffset, positions: out, normals: nor, turnNormals, belly, id, W, Q, soft,
     get speed() { return speed; }, get scale() { return scale; }, get phase() { return phase; }, set phase(v) { phase = lastPhase = v; },
     settle(m) { for (let i = 0; i < 90; i++) step(1 / 60, m); },
-    get tall() { return (P0[id.Head1][1] + rig.lift + .2 * S[id.Head1][0]) * scale; }, slices, P0, S, get girth() { return girth; }, setWalk(w) { walkW = w; },
+    get tall() { return (P0[id.Head1][1] + rig.lift + .2 * S[id.Head1][0]) * scale; }, slices, P0, S, get girth() { return girth; }, setWalk(w) { walkW = upper = w; turn = 0; for (const s of [1, -1]) off0[s].x = off0[s].z = off0[s].k = 0; },
   };
 }

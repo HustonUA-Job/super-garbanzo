@@ -63,10 +63,10 @@ let state = { ...DEFAULTS }, tab = 'fig', spin = false, paused = false, shade = 
 const saved = window.claude?.hot?.data?.state ?? (() => { try { return JSON.parse(localStorage.getItem(KEY)); } catch { return null; } })();
 const LIMIT = Object.fromEntries(Object.keys(TABS).flatMap(t => TABS[t][1].flatMap(g => g.slice(1).map(([k, , lo = -200, hi = 200]) => [k, [lo, hi]])))); LIMIT.walk = [0, 1]; LIMIT.suit = [0, SUITS.length - 1];
 if (saved) for (const k in DEFAULTS) if (Number.isFinite(saved[k])) state[k] = clamp(saved[k], ...LIMIT[k]);
-// a gait saved by the first version, never touched, moves on to the new default walk
-if (saved && saved.line === undefined) {
-  const old = { tempo: 50, stride: 50, sway: 45, swing: 50, bounce: 45, posture: 50 };
-  if (Object.keys(old).every(k => saved[k] === old[k])) for (const k in old) state[k] = DEFAULTS[k]; else state.line = 45;
+// a gait saved by an earlier version, never touched, moves on to the new default walk
+if (saved) {
+  const old = saved.line === undefined ? { tempo: 50, stride: 50, sway: 45, swing: 50, bounce: 45, posture: 50 } : { tempo: 44, stride: 66, sway: 48, swing: 20, bounce: 34, posture: 64, line: 82 };
+  if (Object.keys(old).every(k => saved[k] === old[k])) for (const k in old) state[k] = DEFAULTS[k]; else if (saved.line === undefined) state.line = 45;
 }
 window.claude?.hot?.snapshot?.(() => ({ state }));
 let saveT; const save = () => { clearTimeout(saveT); saveT = setTimeout(() => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch {} }, 300); };
@@ -90,6 +90,7 @@ function draw() {
     <div class="chips"><button id="spin">Обертати</button><button id="shade">М’яке світло</button></div>
     <h2>Кольори костюма</h2><div class="chips" id="suits">${SUITS.map(([n, a, , b, c], i) => `<button data-s="${i}"><i style="background:linear-gradient(90deg,${[a ?? '#33353b', b ?? '#3f5c9c', c ?? '#e23424'].map((x, j) => `${x} ${j * 33}% ${j * 33 + 34}%`).join()})"></i>${n}</button>`).join('')}</div>
     <small>Один палець обертає, два наближають. Кнопка «Порівняти» показує початкову фігуру, поки її тримаєте. До ±100 фігура правдоподібна, далі починається фантазія. «Природність» задає, наскільки сусідні частини тіла підлаштовуються одна під одну. Торкніться числа біля повзунка, щоб скинути його. Налаштування зберігаються на цьому пристрої.</small>
+    <small>Хода спирається на записи живої ходи з <a href="https://zenodo.org/records/8127870">100STYLE Dataset</a>, Ian Mason, <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>: їх усереднено й стилізовано.</small>
     <small>Модель: <a href="https://sketchfab.com/3d-models/eldreda-sunbringer-zenless-zone-zero-a8c41ff635a44c53acfd77c7db3433a1">Eldreda Sunbringer – Zenless Zone Zero</a>, автор <a href="https://sketchfab.com/rendysix">rendysix</a>, ліцензія <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>. Змінено: стиснуто текстури, додано анімацію, фізику та зміну пропорцій.</small>`;
   $('body').innerHTML = h; $('body').scrollTop = 0; sync();
 }
