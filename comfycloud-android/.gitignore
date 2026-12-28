@@ -1,0 +1,9 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+# Signing key: never commit it, the repository is public.
+keystore.properties
+*.jks
+*.keystore
+*.apk
